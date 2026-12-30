@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SignCounter — sign the order, show the card</title>
+<style>
+  :root{--bg:#0b1220;--card:#16213a;--ink:#f5f8ff;--muted:#a9b8d8;--accent:#ffd166;--ok:#3ddc97;--line:#2a3a5f}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+  main{max-width:880px;margin:0 auto;padding:28px 18px 48px}
+  h1{font-size:2.2rem;margin:.2em 0} .sub{color:var(--muted);font-size:1.1rem;line-height:1.5}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:20px}
+  @media(max-width:700px){.grid{grid-template-columns:1fr}}
+  section{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}
+  h2{margin-top:0;font-size:1.05rem;letter-spacing:.04em;text-transform:uppercase;color:var(--accent)}
+  video{width:100%;aspect-ratio:4/3;background:#000;border-radius:12px;object-fit:cover}
+  button{font-size:1.05rem;font-weight:700;border:0;border-radius:12px;padding:14px 18px;cursor:pointer}
+  .primary{background:var(--accent);color:#1a1400;width:100%;margin-top:12px}
+  .confirm{background:var(--ok);color:#04240f;width:100%;margin-top:12px}
+  .ghost{background:transparent;color:var(--ink);border:1px solid var(--line);width:100%;margin-top:10px}
+  .transcript{font-size:1.35rem;line-height:1.45;min-height:3.2em}
+  .item{display:flex;justify-content:space-between;font-size:1.5rem;padding:10px 0;border-bottom:1px solid var(--line)}
+  .total{font-size:2rem;font-weight:800;padding-top:14px}
+  .status{color:var(--muted);min-height:1.4em} .badge{display:inline-block;border:1px solid var(--accent);color:var(--accent);border-radius:999px;padding:2px 10px;font-size:.85rem;font-weight:700}
+  :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <span class="badge">IRIS 5 Hackathon prototype</span>
+  <h1>SignCounter</h1>
+  <p class="sub">For Deaf and hard-of-hearing shop owners, market sellers and freelancers:
+  sign the order in ASL, Sign-Speak IRIS&nbsp;5 turns it into English, and SignCounter
+  shows the customer a big, clear order card to confirm by tap — no speech, no typing,
+  no shouting over a counter.</p>
+
+  <div class="grid">
+    <section aria-labelledby="sign-h">
+      <h2 id="sign-h">1 · Sign the order</h2>
+      <video id="cam" autoplay muted playsinline aria-label="Camera preview for signing"></video>
+      <button class="primary" id="startBtn">Start signing</button>
+      <label class="sub" for="keyInput" style="display:block;margin-top:14px">
+        Sign-Speak <strong>publishable</strong> key (s8k_pk_…) (live mode only; stays in this
+        browser tab, never sent anywhere except Sign-Speak)</label>
+      <input id="keyInput" type="password" autocomplete="off"
+        placeholder="Paste publishable key — leave empty for demo"
+        style="width:100%;margin-top:6px;padding:12px;border-radius:12px;
+        border:1px solid var(--line);background:transparent;color:var(--ink);
+        font-size:1rem">
+      <button class="ghost" id="demoBtn">Try the demo transcript</button>
+      <p class="status" id="status" role="status"></p>
+    </section>
+
+    <section aria-labelledby="card-h">
+      <h2 id="card-h">2 · Customer confirms</h2>
+      <p class="transcript" id="transcript" aria-live="polite">Your signed order will appear here.</p>
+      <div id="items"></div>
+      <div class="total" id="total"></div>
+      <button class="confirm" id="confirmBtn" disabled>✓ Confirm order</button>
+      <button class="ghost" id="clearBtn">Clear</button>
+    </section>
+  </div>
+  <p class="sub" style="margin-top:18px">Demo mode uses a sample transcript and is labelled as such.
+  Live mode sends camera video to the Sign-Speak API only after the seller taps
+  “Start signing” and grants camera permission; nothing is recorded by this page itself.</p>
+</main>
+
+<script>
+// SignCounter order parser: turns an English transcript from the
+// Sign-Speak IRIS 5 API (ASL -> English) into a structured order card.
+// Pure functions, no network, no keys. Unit-tested in test.mjs.
+
+const ONES = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+  eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13,
+  fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18,
+  nineteen: 19,
+};
+const TENS = {
+  twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60,
+  seventy: 70, eighty: 80, ninety: 90,
+};
+// A spoken number: digits, a one/teen word, a tens word, or tens+ones
+// ("twenty five", "twenty-five"). Longest alternatives first.
+const NUM = String.raw`(?:\d+(?:\.\d{1,2})?|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?|nineteen|eighteen|seventeen|sixteen|fifteen|fourteen|thirteen|twelve|eleven|ten|nine|eight|seven|six|five|four|three|two|one)`;
+
+function parseQuantity(token) {
+  if (!token) return null;
+  const t = String(token).toLowerCase().trim().replace(/-/g, " ");
+  if (/^\d+(?:\.\d+)?$/.test(t)) return Number(t);
+  if (t === "a" || t === "an") return 1;
+  const parts = t.split(/\s+/);
+  if (parts.length === 2 && TENS[parts[0]] && ONES[parts[1]] < 10)
+    return TENS[parts[0]] + ONES[parts[1]];
+  return ONES[t] ?? TENS[t] ?? null;
+}
+
+// Accepts transcripts like:
+//  "two coffees, one sandwich, total eighteen dollars"
+//  "3 notebooks and 2 pens, 45 dollars please"
+//  "twenty one pens, total twenty five dollars"
+// Returns { items:[{qty,name}], total:number|null, raw }
+function parseOrder(transcript) {
+  const raw = String(transcript || "").trim();
+  const lower = raw.toLowerCase();
+
+  let total = null;
+  const totalMatch =
+    lower.match(new RegExp(String.raw`total(?:\s+is)?\s+\$?(${NUM})`)) ||
+    lower.match(new RegExp(String.raw`\$(${NUM})\s*(?:dollars?|total)?\s*(?:please)?\.?$`)) ||
+    lower.match(new RegExp(String.raw`(${NUM})\s+dollars?\b`));
+  if (totalMatch) total = parseQuantity(totalMatch[1]);
+
+  // Strip the total clause so it is not mistaken for an item.
+  const body = lower
+    .replace(new RegExp(String.raw`,?\s*total(?:\s+is)?\s+\$?${NUM}\s*(?:dollars?)?`, "g"), "")
+    .replace(new RegExp(String.raw`,?\s*\$?${NUM}\s+dollars?\s*(?:please)?`, "g"), "")
+    .replace(/\bplease\b/g, "");
+
+  const items = [];
+  const parts = body.split(/,|\band\b/).map((s) => s.trim()).filter(Boolean);
+  for (const part of parts) {
+    const m = part.match(new RegExp(String.raw`^(${NUM}|an?)\s+(.+)$`));
+    if (m) {
+      const qty = parseQuantity(m[1]);
+      const name = m[2].replace(/\s+/g, " ").trim();
+      if (qty && name) items.push({ qty, name });
+    } else if (part.length > 1) {
+      items.push({ qty: 1, name: part });
+    }
+  }
+  return { items, total, raw };
+}
+
+function formatOrder(order) {
+  const lines = order.items.map((i) => `${i.qty} × ${i.name}`);
+  if (order.total !== null) lines.push(`Total: $${order.total.toFixed(2)}`);
+  return lines.join("\n");
+}
+
+// SignCounter -> Sign-Speak API adapter, current /v1 API.
+// Rewired 2026-12-30 to the current /v1 API: the legacy endpoints
+// used before are not in the current docs and do not accept the new
+// Publishable keys, so they are gone from here.
+//
+// Documented /v1 surface used (docs.sign-speak.com, checked 2026-12-30;
+// homepage curl example on sign-speak.com):
+//  - Base: https://api.sign-speak.com/v1, Authorization: Bearer <key>.
+//  - Live camera over WebRTC: POST /v1/realtime/calls; results arrive
+//    as events while the user signs. iris.5.glance is the documented
+//    real-time default; iris.5.glimpse may serve as interim model
+//    (slr.interim.model); final caption timing is measured from the
+//    `slr.stop` signal.
+//  - Clip translation: POST /v1/sign/translations with JSON
+//    {model, input:{url}, sign_language:"ase", language:"en"}
+//    (homepage example). Translation jobs run in the background:
+//    the request returns 202 and the result is collected when ready.
+//  - GET /v1/models lists models (not needed at runtime here).
+//
+// Key handling: only a Publishable key (s8k_pk_...) may run in the
+// browser. Never put a secret/private key in this page. No key is
+// hard-coded; the seller pastes their publishable key and it stays in
+// sessionStorage only.
+//
+// NOT yet verified with a real key (needs delete-and-recreate of the
+// publishable key, then paste-test on the deployed page):
+//  - exact realtime session-config field layout and event names/shapes
+//    (parsing below is defensive: any event carrying transcript-like
+//    text is accepted; final/locked flags end an utterance),
+//  - whether /sign/translations accepts inline base64 input
+//    (input.data) in addition to the documented input.url, and the
+//    exact job-status/result envelope (polling below is defensive).
+// Errors surface the HTTP status and a short body excerpt so the
+// paste-test shows exactly what the API said. Nothing here fakes a
+// transcript: demo mode lives in index.html and is labelled as demo.
+
+const API_BASE = "https://api.sign-speak.com/v1";
+const REALTIME_CALLS_URL = API_BASE + "/realtime/calls";
+const TRANSLATIONS_URL = API_BASE + "/sign/translations";
+const LIVE_MODEL = "iris.5.glance";    // documented realtime default
+const INTERIM_MODEL = "iris.5.glimpse"; // documented interim option
+const CLIP_MODEL = "iris.5.view";       // best short-utterance score
+
+// Session config sent with the WebRTC offer. Field names follow the
+// documented vocabulary (slr.stop, slr.interim.model); extra mirrored
+// fields are harmless if the server ignores unknown keys, and the
+// paste-test error excerpt will show if it does not.
+function buildRealtimeSession() {
+  return {
+    type: "realtime",
+    model: LIVE_MODEL,
+    slr: {
+      model: LIVE_MODEL,
+      interim: { model: INTERIM_MODEL },
+      sign_language: "ase",
+      language: "en",
+    },
+    sign_language: "ase",
+    language: "en",
+  };
+}
+
+// Pull English text out of any documented/plausible v1 shape:
+// realtime events, translation job results (segments with text),
+// and nested envelopes. Returns "" when there is no text yet.
+function extractTranscript(payload) {
+  if (payload == null) return "";
+  if (typeof payload === "string") {
+    const t = payload.trim();
+    if (!t) return "";
+    try { return extractTranscript(JSON.parse(t)); }
+    catch { return t; }
+  }
+  if (Array.isArray(payload))
+    return payload.map(extractTranscript).filter(Boolean).join(" ").trim();
+  for (const k of ["transcript", "text", "translation", "caption",
+                   "prediction", "output", "result", "data"]) {
+    const v = payload[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (v && typeof v === "object") {
+      const t = extractTranscript(v);
+      if (t) return t;
+    }
+  }
+  if (Array.isArray(payload.segments))
+    return extractTranscript(payload.segments);
+  if (Array.isArray(payload.output)) return extractTranscript(payload.output);
+  return "";
+}
+
+// Is this realtime event a finished/locked utterance (vs interim)?
+function isFinalEvent(ev) {
+  if (!ev || typeof ev !== "object") return false;
+  if (ev.final === true || ev.finished === true || ev.locked === true ||
+      ev.is_final === true) return true;
+  const type = String(ev.type || ev.event || "").toLowerCase();
+  return /(final|locked|completed|done|stopped)/.test(type) &&
+         !/(interim|partial|delta)/.test(type);
+}
+
+// Human-readable, key-free error text for the status line: always
+// carries the error name (DOMException name, TypeError, AbortError…)
+// and, for API errors, the HTTP status baked into the message. The
+// publishable key is scrubbed out if it ever appears in a message.
+function describeError(e, apiKey) {
+  let text = e && e.message ? String(e.message) : String(e || "Unknown error");
+  if (apiKey) text = text.split(apiKey).join("[key hidden]");
+  const name = e && e.name && e.name !== "Error" ? e.name : "";
+  return name && !text.includes(name) ? `${name}: ${text}` : text;
+}
+
+async function apiError(res, what, apiKey) {
+  let body = "";
+  try { body = (await res.text()).slice(0, 300); } catch {}
+  if (apiKey) body = body.split(apiKey).join("[key hidden]");
+  return new Error(
+    `Sign-Speak ${what} returned ${res.status}` +
+    (body ? `: ${body}` : "") +
+    " (check the publishable key; no charge beyond free credit).");
+}
+
+// Live session over WebRTC. Returns { stop, ready } — ready resolves
+// once the realtime call is connected and rejects (also via onError)
+// the moment connecting fails, so the page can show the failure at
+// Start time instead of only after Stop. stop() sends slr.stop,
+// waits briefly for the final caption, resolves with the transcript.
+// onError fires immediately for connection/API/channel failures.
+function createSignSpeakSession({ apiKey, stream, onPartial,
+                                         onError, onConnected,
+                                         connectTimeoutMs = 20000,
+                                         fetchFn = fetch,
+                                         RTCPeerConnectionImpl =
+                                           globalThis.RTCPeerConnection }) {
+  if (!apiKey) throw new Error("No Sign-Speak publishable key configured.");
+  if (!RTCPeerConnectionImpl)
+    throw new Error("WebRTC is not available in this browser " +
+      "(RTCPeerConnection missing). Try the demo transcript instead.");
+  const pc = new RTCPeerConnectionImpl();
+  const finals = [];
+  let settle = null, stopping = false, failed = false;
+  const done = new Promise((resolve, reject) => { settle = { resolve, reject }; });
+  done.catch(() => {}); // rejection is also reported via onError/ready
+  const fail = (e) => {
+    if (failed) return;
+    failed = true;
+    const err = e instanceof Error ? e : new Error(String(e));
+    try { pc.close(); } catch {}
+    settle.reject(err);
+    if (onError) onError(err);
+  };
+  const finish = () => {
+    const text = finals.join(" ").trim();
+    try { pc.close(); } catch {}
+    if (text) settle.resolve(text);
+    else settle.reject(new Error(
+      "No transcript came back. Try signing again, closer to the " +
+      "camera and in good light."));
+  };
+
+  for (const track of stream.getTracks()) pc.addTrack(track, stream);
+  const channel = pc.createDataChannel("sign-speak-events");
+  channel.addEventListener("message", (event) => {
+    let ev;
+    try { ev = JSON.parse(event.data); } catch { return; }
+    if (ev && (ev.type === "error" || ev.error)) {
+      fail(new Error(
+        "Sign-Speak realtime error: " +
+        (extractTranscript(ev.error || ev) || JSON.stringify(ev).slice(0, 200))));
+      return;
+    }
+    const text = extractTranscript(ev);
+    if (!text) return;
+    if (isFinalEvent(ev)) {
+      if (!finals.includes(text)) finals.push(text);
+      if (stopping) finish();
+    } else if (onPartial) onPartial(text);
+  });
+  // Some deployments may open the events channel from the server side.
+  pc.addEventListener("datachannel", (e) => {
+    e.channel.addEventListener("message", (event) => {
+      try {
+        const ev = JSON.parse(event.data);
+        const text = extractTranscript(ev);
+        if (text && isFinalEvent(ev) && !finals.includes(text)) {
+          finals.push(text);
+          if (stopping) finish();
+        } else if (text && onPartial) onPartial(text);
+      } catch {}
+    });
+  });
+
+  // Connection failures must reach the status line at once, not hide
+  // until Stop is tapped.
+  const onConnState = () => {
+    const s = pc.connectionState || pc.iceConnectionState;
+    if (s === "failed" || s === "closed")
+      fail(new Error(`WebRTC connection ${s} before any transcript ` +
+        "arrived. Check the network and key, or use the demo transcript."));
+  };
+  pc.addEventListener("connectionstatechange", onConnState);
+  pc.addEventListener("iceconnectionstatechange", onConnState);
+  channel.addEventListener("error", (e) =>
+    fail(new Error("Sign-Speak events channel error: " +
+      describeError(e && (e.error || e), apiKey))));
+
+  const connected = (async () => {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    // Wait for ICE gathering so the single POST carries candidates
+    // (trickle may not be supported by the calls endpoint).
+    await new Promise((resolve) => {
+      if (pc.iceGatheringState === "complete") return resolve();
+      const check = () => {
+        if (pc.iceGatheringState === "complete") {
+          pc.removeEventListener("icegatheringstatechange", check);
+          resolve();
+        }
+      };
+      pc.addEventListener("icegatheringstatechange", check);
+      setTimeout(resolve, 3000);
+    });
+    const form = new FormData();
+    form.set("sdp", pc.localDescription.sdp);
+    form.set("session", JSON.stringify(buildRealtimeSession()));
+    let res;
+    const ctl = typeof AbortController !== "undefined"
+      ? new AbortController() : null;
+    const timer = ctl
+      ? setTimeout(() => ctl.abort(), connectTimeoutMs) : null;
+    try {
+      res = await fetchFn(REALTIME_CALLS_URL, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: form,
+        ...(ctl ? { signal: ctl.signal } : {}),
+      });
+    } catch (e) {
+      // Network failure / CORS / timeout: name it, never swallow it.
+      throw new Error("Could not reach Sign-Speak realtime/calls (" +
+        describeError(e, apiKey) + "). Check the network, or use " +
+        "the demo transcript.");
+    } finally { if (timer) clearTimeout(timer); }
+    if (!res.ok) throw await apiError(res, "realtime/calls", apiKey);
+    const answerSdp = await res.text();
+    await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    if (onConnected) onConnected();
+  })();
+  connected.catch(fail);
+
+  return {
+    ready: connected,
+    async stop() {
+      stopping = true;
+      await connected.catch(() => {});
+      try {
+        if (channel.readyState === "open")
+          channel.send(JSON.stringify({ type: "slr.stop" }));
+      } catch {}
+      // Final caption lands ~2s after slr.stop for iris.5.glance;
+      // allow generous headroom, then settle with whatever arrived.
+      setTimeout(finish, 8000);
+      return done;
+    },
+  };
+}
+
+// Clip fallback: POST /v1/sign/translations (background job, 202),
+// then poll the job until it completes. Inline base64 input.data is
+// NOT in the documented example (input.url is) — if the API rejects
+// it, the error excerpt says so and live WebRTC remains the path.
+async function transcribeClip({ apiKey, blob, fetchFn = fetch,
+                                       pollMs = 2000, maxPolls = 45,
+                                       sleep = (ms) =>
+                                         new Promise((r) => setTimeout(r, ms)) }) {
+  if (!apiKey) throw new Error("No Sign-Speak publishable key configured.");
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 0x8000)
+    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  const headers = { Authorization: `Bearer ${apiKey}`,
+                    "Content-Type": "application/json" };
+  const res = await fetchFn(TRANSLATIONS_URL, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      model: CLIP_MODEL,
+      input: { data: btoa(bin), media_type: blob.type || "video/webm" },
+      sign_language: "ase",
+      language: "en",
+    }),
+  });
+  if (!res.ok && res.status !== 202)
+    throw await apiError(res, "sign/translations", apiKey);
+  let job = await res.json().catch(() => ({}));
+  let text = extractTranscript(job);
+  if (text) return text;
+  const id = job.id || job.job_id || job.request_id;
+  if (!id) throw new Error(
+    "Sign-Speak accepted the clip but returned no job id or transcript: " +
+    JSON.stringify(job).slice(0, 300));
+  for (let i = 0; i < maxPolls; i++) {
+    await sleep(pollMs);
+    const poll = await fetchFn(`${TRANSLATIONS_URL}/${id}`,
+                               { headers: { Authorization: `Bearer ${apiKey}` } });
+    if (!poll.ok) throw await apiError(poll, "sign/translations poll", apiKey);
+    job = await poll.json().catch(() => ({}));
+    text = extractTranscript(job);
+    const status = String(job.status || "").toLowerCase();
+    if (text && status !== "processing" && status !== "pending" &&
+        status !== "queued" && status !== "running") return text;
+    if (/(failed|error|cancel)/.test(status)) throw new Error(
+      "Sign-Speak translation job " + status + ": " +
+      JSON.stringify(job).slice(0, 300));
+    if (text && i > 2) return text; // text present, status field absent
+  }
+  throw new Error("Sign-Speak translation job did not finish in time.");
+}
+
+
+// Live mode uses the seller's own Publishable key (v1 WebRTC), pasted above and kept in
+// sessionStorage only. No key is hard-coded; demo works with no key.
+let session = null, stream = null;
+
+const $ = (id) => document.getElementById(id);
+const DEMO = "two coffees, one sandwich, total 18 dollars";
+
+function showOrder(transcript, isDemo) {
+  $("transcript").textContent = (isDemo ? "Demo transcript: " : "") + "“" + transcript + "”";
+  const order = parseOrder(transcript);
+  $("items").replaceChildren(...order.items.map(i => {
+    const row = document.createElement("div"); row.className = "item";
+    const name = document.createElement("span"); name.textContent = i.name;
+    const qty = document.createElement("strong"); qty.textContent = "× " + i.qty;
+    row.append(name, qty); return row;
+  }));
+  $("total").textContent = order.total !== null ? "Total $" + order.total.toFixed(2) : "";
+  $("confirmBtn").disabled = order.items.length === 0;
+  $("status").textContent = isDemo ? "Demo only — no API call was made." : "";
+}
+
+$("demoBtn").addEventListener("click", () => showOrder(DEMO, true));
+$("clearBtn").addEventListener("click", () => {
+  $("transcript").textContent = "Your signed order will appear here.";
+  $("items").innerHTML = ""; $("total").textContent = "";
+  $("confirmBtn").disabled = true; $("status").textContent = "";
+});
+$("confirmBtn").addEventListener("click", () => {
+  $("status").textContent = "Order confirmed by customer tap. Show this screen as the receipt.";
+  $("confirmBtn").disabled = true;
+});
+$("keyInput").value = sessionStorage.getItem("signspeakPublicKey") || "";
+$("keyInput").addEventListener("change", (e) =>
+  sessionStorage.setItem("signspeakPublicKey", e.target.value.trim()));
+
+const DEMO_HINT = " You can still tap “Try the demo transcript” below — " +
+  "it needs no camera and no key.";
+
+// Every camera failure lands on the status line with its error name,
+// so a camera-less browser says so instead of doing nothing.
+function cameraError(e) {
+  const name = (e && e.name) || "";
+  const known = {
+    NotAllowedError: "Camera permission was denied or dismissed",
+    NotFoundError: "No camera was found on this device/browser",
+    OverconstrainedError: "No camera matches the requested video",
+    NotReadableError: "The camera is busy or unreadable (another app may hold it)",
+    SecurityError: "Camera access is blocked here (needs HTTPS and permission)",
+    AbortError: "Starting the camera was aborted",
+    TimeoutError: "The camera did not answer in time (permission prompt " +
+      "unanswered, or no camera in this browser)",
+  }[name];
+  return (known || "Camera failed to start") +
+    (name ? ` (${name})` : "") +
+    (e && e.message && !known ? ": " + e.message : "") + "." + DEMO_HINT;
+}
+
+async function openCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    throw Object.assign(new Error("getUserMedia unavailable"),
+      { name: "NotFoundError" });
+  const pending = navigator.mediaDevices.getUserMedia(
+    { video: true, audio: false });
+  // A permission prompt nobody answers (e.g. headless/cloud browser)
+  // must not hang silently: time out and say so.
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(
+      new Error("getUserMedia timed out"), { name: "TimeoutError" })),
+      15000);
+  });
+  try { return await Promise.race([pending, timeout]); }
+  catch (e) {
+    pending.then((s) => s.getTracks().forEach((t) => t.stop()),
+                 () => {});
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
+$("startBtn").addEventListener("click", async () => {
+  const btn = $("startBtn");
+  const apiKey = $("keyInput").value.trim();
+  try {
+    if (session) {                       // second tap = stop & transcribe
+      btn.disabled = true;
+      $("status").textContent = "Transcribing with IRIS 5…";
+      const text = await session.stop();
+      session = null;
+      stream?.getTracks().forEach((t) => t.stop());
+      btn.textContent = "Start signing"; btn.disabled = false;
+      showOrder(text, false);
+      return;
+    }
+    if (!apiKey) throw new Error(
+      "Paste your Sign-Speak publishable key for live mode, or use the demo transcript.");
+    // Immediate feedback: the status line moves on the tap itself,
+    // before camera or network have answered.
+    btn.disabled = true;
+    $("status").textContent = "Starting camera… allow camera access if asked.";
+    try { stream = await openCamera(); }
+    catch (e) { throw new Error(cameraError(e)); }
+    $("cam").srcObject = stream;
+    $("status").textContent = "Camera on. Connecting to Sign-Speak IRIS 5…";
+    session = createSignSpeakSession({ apiKey, stream,
+      onPartial: (t) => { $("status").textContent = "Signing… “" + t + "”"; },
+      onError: (e) => {
+        $("status").textContent = "Live signing stopped: " +
+          describeError(e, apiKey) + DEMO_HINT;
+        session = null;
+        stream?.getTracks().forEach((t) => t.stop());
+        btn.textContent = "Start signing"; btn.disabled = false;
+      } });
+    await session.ready;   // connection/API failure surfaces right here
+    btn.textContent = "Stop — show order card"; btn.disabled = false;
+    $("status").textContent =
+      "Connected. Sign the order, then tap Stop.";
+  } catch (e) {
+    session = null;
+    stream?.getTracks().forEach((t) => t.stop());
+    btn.textContent = "Start signing"; btn.disabled = false;
+    $("status").textContent = describeError(e, apiKey);
+  }
+});
+</script>
+</body>
+</html>
